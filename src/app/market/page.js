@@ -40,14 +40,32 @@ export default function MarketPage() {
     /* ---------------- AUTH ---------------- */
     const [username, setUsername] = useState(null);
     const [loading, setLoading] = useState(true);
+    const [token, setToken] = useState(null);
 
     useEffect(() => {
-        const token = Cookies.get("token");
-        if (!token) return setLoading(false);
+        const t = Cookies.get("token");
+        const u = Cookies.get("username");
 
-        api.post("/auth", { token })
-            .then((r) => setUsername(r.data.username))
-            .catch(() => Cookies.remove("token"))
+        // Show username immediately if cookie exists
+        if (u) setUsername(u);
+
+        setToken(t);
+
+        if (!t) {
+            setLoading(false);
+            return;
+        }
+
+        // Validate token with backend
+        api.post("/auth", { token: t })
+            .then((r) => {
+                setUsername(r.data.username);
+                Cookies.set("username", r.data.username, { expires: 1 });
+            })
+            .catch(() => {
+                // DO NOT erase token on refresh failure
+                setUsername(null);
+            })
             .finally(() => setLoading(false));
     }, []);
 
@@ -55,11 +73,16 @@ export default function MarketPage() {
     const [search, setSearch] = useState("");
     const [results, setResults] = useState([]);
     const [timeframe, setTimeframe] = useState("TIME_SERIES_DAILY");
+
     const [symbol, setSymbol] = useState(null);
     const [stockName, setStockName] = useState(null);
+
     const [ohlc, setOhlc] = useState([]);
+    const [latestPrice, setLatestPrice] = useState(null);
+
     const [news, setNews] = useState([]);
     const [newsLoading, setNewsLoading] = useState(false);
+
     const [watchlistLoading, setWatchlistLoading] = useState(false);
 
     /* ---------------- SEARCH ---------------- */
@@ -72,8 +95,10 @@ export default function MarketPage() {
                     query: search,
                     timeframe,
                 });
-                setResults(r.data.result);
-            } catch {}
+                setResults(r.data?.result || []);
+            } catch (err) {
+                console.error("Search failed", err);
+            }
         }, 400);
 
         return () => clearTimeout(t);
@@ -87,18 +112,28 @@ export default function MarketPage() {
             .then((r) => {
                 const raw =
                     typeof r.data === "string" ? JSON.parse(r.data) : r.data;
-                setOhlc(
-                    raw.map((d) => ({
-                        date: d.dates,
-                        open: d.opens,
-                        high: d.highs,
-                        low: d.lows,
-                        close: d.closes,
-                        volume: d.volumes,
-                    })),
-                );
+
+                const formatted = raw.map((d) => ({
+                    date: d.dates,
+                    open: d.opens,
+                    high: d.highs,
+                    low: d.lows,
+                    close: d.closes,
+                    volume: d.volumes,
+                }));
+
+                setOhlc(formatted);
+
+                if (formatted.length > 0) {
+                    const last = formatted[formatted.length - 1];
+                    setLatestPrice(last.close);
+                }
             })
-            .catch(() => setOhlc([]));
+            .catch((err) => {
+                console.error("Graph fetch failed", err);
+                setOhlc([]);
+                setLatestPrice(null);
+            });
     }, [symbol, timeframe]);
 
     /* ---------------- NEWS ---------------- */
@@ -106,25 +141,58 @@ export default function MarketPage() {
         if (!symbol) return;
 
         setNewsLoading(true);
-        api.get("/bse/news")
-            .then((r) => setNews(r.data?.result || []))
-            .catch(() => setNews([]))
+
+        // Pass symbol so backend returns stock-specific news
+        api.get(`/bse/news?symbol=${symbol}`)
+            .then((r) => {
+                // Backend returns: { result: [ { title, body, summary } ] }
+                setNews(r.data?.result || []);
+            })
+            .catch((err) => {
+                console.error("News fetch failed", err);
+                setNews([]);
+            })
             .finally(() => setNewsLoading(false));
     }, [symbol]);
 
+    /* ---------------- SEND DATA ---------------- */
+    async function sendStockData(stockSymbol, price) {
+        if (!token || !username || !stockSymbol || !price) return;
+
+        try {
+            await api.post("/watchlist", {
+                token: token,
+                username: username,
+                stock: stockSymbol,
+                price: price,
+            });
+        } catch (err) {
+            console.error("send_data failed", err.response?.data || err);
+        }
+    }
+
     /* ---------------- WATCHLIST ---------------- */
     async function addToWatchlist() {
-        if (!symbol || !stockName) return;
+        if (!symbol || !stockName || !token) {
+            alert("Please login first");
+            return;
+        }
 
         try {
             setWatchlistLoading(true);
+
             await api.post("/watchlist", {
                 symbol: symbol,
-                name: stockName,
+                stock: stockName,
                 token: token,
             });
+
+            // Send latest stock data
+            await sendStockData(symbol, latestPrice);
+
             alert("Added to watchlist!");
         } catch (err) {
+            console.error(err.response?.data || err);
             alert("Failed to add to watchlist");
         } finally {
             setWatchlistLoading(false);
@@ -151,6 +219,13 @@ export default function MarketPage() {
         cookies.setItem("timeframe", timeframe);
     }
 
+    /* ---------------- AUTO SEND PRICE UPDATES ---------------- */
+    useEffect(() => {
+        if (symbol && latestPrice) {
+            sendStockData(symbol, latestPrice);
+        }
+    }, [latestPrice]);
+
     return (
         <main className="h-screen w-screen bg-neutral-950 text-white flex flex-col">
             {/* ---------------- NAV ---------------- */}
@@ -158,6 +233,7 @@ export default function MarketPage() {
                 <img
                     src="http://127.0.0.1:8000/images/product_image"
                     className="w-20"
+                    alt="Logo"
                 />
 
                 <div className="flex gap-4 items-center">
@@ -277,6 +353,12 @@ export default function MarketPage() {
                             <p className="text-white">Loading...</p>
                         )}
 
+                        {!newsLoading && news.length === 0 && (
+                            <p className="text-neutral-400">
+                                No news available for this stock
+                            </p>
+                        )}
+
                         <div className="space-y-4 overflow-y-auto">
                             {news.map((n, i) => (
                                 <div
@@ -284,7 +366,7 @@ export default function MarketPage() {
                                     className="border-b border-neutral-800 pb-4"
                                 >
                                     <p className="font-semibold text-white">
-                                        {n.header}
+                                        {n.title}
                                     </p>
                                     <p className="text-sm text-neutral-200 mt-1">
                                         {n.summary}
